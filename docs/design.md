@@ -21,9 +21,9 @@ It leaves out:
 ## Decisions
 
 - **A deck, not a bundled module.** A client for one vendor's protocol belongs
-  in the deck ecosystem. The deck is one of the bundled modules that
-  `jennifer` moves out (M30.1 in its milestones) and keeps the module's
-  surface, so migrating changes only the import.
+  in the deck ecosystem. It replaces the bundled `mactelnet` module, removed
+  in 0.28.0, and keeps the module's surface, so migrating changes only the
+  import.
 - **Login method from the salt, MD5 on request.** The router's salt length
   selects MD5 (16 bytes) or EC-SRP (49 bytes, a 33-byte server key and a
   16-byte salt). The client offers its EC-SRP public key up front, as RouterOS
@@ -107,12 +107,10 @@ one, so CI parses it only.
 
 ## Dependencies on the interpreter
 
-- The floor is `>=0.28.0` (the calls 0.29.0 removes are replaced by their 0.28.0 forms), for the UTF-8 codecs of `encoding.encode` /
-  `decode` and `strings.replicate`; the bundled module is deprecated from
-  0.26.0 (M30.1).
+- The floor is `>=0.29.0`, for the declared return types of the exported
+  functions; `binary.fromUint` and `time.unixMilliseconds` need 0.28.0.
 - `crypto.mtweiKeygen` / `mtweiId` / `mtweiClientKey` (EC-SRP) and
-  `net.bindToDevice`, which stay in the interpreter after the bundled module is
-  removed, plus `net`'s broadcast UDP and `kv`.
+  `net.bindToDevice`, plus `net`'s broadcast UDP and `kv`.
 - `binary.fromUint` / `binary.readUint` for the header and control-block
   fields (M29.54, 0.28.0).
 - The `net` capability and Linux™, so the default `jennifer` binary only.
