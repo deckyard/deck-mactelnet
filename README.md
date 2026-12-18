@@ -9,15 +9,14 @@ console: a RouterOS™ command line reached by the router's MAC address, with no
 IP configured on either side. It is the way to give a fresh or just-reset
 router its first address.
 
-It was Jennifer's bundled `mactelnet.j` module until 0.27; the surface is the
-same, so moving over changes only the import:
+This deck is part of [Deckyard](https://github.com/deckyard), community decks for [Jennifer](https://jennifer-lang.dev/).
+
+It replaces Jennifer's bundled `mactelnet.j` module, removed in 0.28.0; the
+surface is the same, so moving over changes only the import:
 
 ```jennifer
 import "@deckyard/mactelnet/" as mactelnet;   # was: import "mactelnet.j" as mactelnet;
 ```
-
-Up to 0.2.0 this deck was `@jennifer/mactelnet`. To switch, change the `[decks]`
-entry to `"@deckyard/mactelnet" = "^0.3.0"` and the imports to `"@deckyard/mactelnet/"`.
 
 **[Documentation](https://deckyard.github.io/deck-mactelnet/)**
 
@@ -43,7 +42,7 @@ mactelnet.close($s);
 
 ## Requirements
 
-Jennifer 0.28.0 or newer, the default `jennifer` binary (`net`) on Linux™, not
+Jennifer 0.29.0 or newer, the default `jennifer` binary (`net`) on Linux™, not
 `jennifer-tiny`, and the router on the same Layer-2 segment.
 
 ## Development
