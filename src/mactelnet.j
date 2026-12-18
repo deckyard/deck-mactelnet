@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: LGPL-3.0-only
 # SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev>
-# pragma-jennifer-version: >=0.28.0
+# pragma-jennifer-version: >=0.29.0
 # pragma-jennifer-capability: net
 
 /**
@@ -169,7 +169,7 @@ func utf8(s as string) {
  * @param s {string} the MAC address text
  * @return {bytes} the 6-byte address
  */
-export func parseMac(s as string) {
+export func parseMac(s as string) as bytes {
     def clean as string init strings.replace($s, ":", "");
     $clean = strings.replace($clean, "-", "");
     $clean = strings.lower(strings.trim($clean));
@@ -188,7 +188,7 @@ export func parseMac(s as string) {
  * @param b {bytes} the 6-byte address
  * @return {string} "aa:bb:cc:dd:ee:ff"
  */
-export func formatMac(b as bytes) {
+export func formatMac(b as bytes) as string {
     def n as int init len($b);
     if ($n != 6) {
         fail("a MAC address is 6 bytes, got {$n}");
@@ -586,7 +586,7 @@ func closeQuiet(s as Session) {
  * @param password {string} the login password ("" for none)
  * @return {Session} a logged-in session
  */
-export func connect(iface as string, mac as string, user as string, password as string) {
+export func connect(iface as string, mac as string, user as string, password as string) as Session {
     return connectWith(options($iface, $mac, $user, $password));
 }
 
@@ -599,7 +599,7 @@ export func connect(iface as string, mac as string, user as string, password as 
  * @param password {string} the login password ("" for none)
  * @return {Options} the options
  */
-export func options(iface as string, mac as string, user as string, password as string) {
+export func options(iface as string, mac as string, user as string, password as string) as Options {
     return Options{
         iface: $iface,
         mac: $mac,
@@ -618,7 +618,7 @@ export func options(iface as string, mac as string, user as string, password as 
  * @param opts {Options} the connection options
  * @return {Session} a logged-in session
  */
-export func connectWith(opts as Options) {
+export func connectWith(opts as Options) as Session {
     return openSession($opts, "255.255.255.255:{MT_PORT}");
 }
 
@@ -741,7 +741,7 @@ func openSession(opts as Options, target as string) {
  * @param text {string} the text to send
  * @return {null} nothing
  */
-export func send(s as Session, text as string) {
+export func send(s as Session, text as string) as null {
     sendData($s, utf8($text));
     return;
 }
@@ -754,7 +754,7 @@ export func send(s as Session, text as string) {
  * @param timeoutMs {int} how long to wait for output, in milliseconds
  * @return {string} the console output received
  */
-export func recv(s as Session, timeoutMs as int) {
+export func recv(s as Session, timeoutMs as int) as string {
     pump($s, $timeoutMs);
     return drainBuf($s.state);
 }
@@ -764,7 +764,7 @@ export func recv(s as Session, timeoutMs as int) {
  * @param s {Session} the session
  * @return {bool} true once the session has ended
  */
-export func closed(s as Session) {
+export func closed(s as Session) as bool {
     return kv.get($s.state, "open") == "0";
 }
 
@@ -773,7 +773,7 @@ export func closed(s as Session) {
  * @param s {Session} the session
  * @return {null} nothing
  */
-export func close(s as Session) {
+export func close(s as Session) as null {
     try {
         sendRaw($s, buildHeader(PTYPE_END, $s.srcmac, $s.dstmac, $s.seskey, 0));
     } catch (e) { # lint-disable: L103
