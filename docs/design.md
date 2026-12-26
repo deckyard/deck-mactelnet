@@ -1,6 +1,3 @@
-<!-- SPDX-License-Identifier: LGPL-3.0-only -->
-<!-- SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev> -->
-
 # Design
 
 ## Scope
@@ -33,7 +30,10 @@ It leaves out:
   (`connectWith`); `connect` keeps its four parameters and EC-SRP only.
 - **Reliable sends.** Each DATA packet is resent on a fixed schedule (150, 250,
   500, 900 and 1500 ms) until the router acknowledges it; packets that arrive
-  meanwhile are acknowledged and kept. Each wait ends at a deadline taken when
+  meanwhile are acknowledged and kept. Only an ACK whose counter is the byte
+  count up to the packet's end confirms it: a router repeats its last ACK for a
+  packet it got twice, and every ten seconds on an idle session. Input longer
+  than 1024 bytes is split, so each packet fits one Ethernet frame. Each wait ends at a deadline taken when
   it starts, so datagrams from other hosts cannot extend it.
 - **Counters in a `kv.Store`.** The send and receive counters and the
   unread output change on every call, and a struct passed into a module
@@ -41,6 +41,10 @@ It leaves out:
 - **Only the router's packets count.** A packet must carry the session key
   and come from the router's MAC; anything else, and any datagram shorter than
   a header, is dropped. Duplicates are dropped by the receive counter.
+- **Text decoded across packets.** The router cuts its output by bytes, so the
+  start of a character at a packet's end waits for the next packet. A packet
+  that is not UTF-8 is acknowledged, dropped and reported by the next `recv`;
+  left unacknowledged, it would be resent and block the session.
 - **Best-effort interface bind.** The socket is bound to `iface` when the
   kernel allows it and left unbound otherwise, so an unprivileged run still
   works on a host with one link.
@@ -49,13 +53,13 @@ It leaves out:
 
 The deck throws an `Error` of kind `"mactelnet"` for a failed login (with the
 router's text), an MD5 login without `allowLegacyMd5`, an unknown local
-interface, a malformed MAC address, a router that never sends a salt and a salt
-of an unknown length. These come from the
+interface, a malformed MAC address, a router that never sends a salt, a salt
+of an unknown length and console output that is not UTF-8. These come from the
 caller's input or the router's refusal, not from a status or code the router
 reports, so there is no error struct (as for `@deckyard/statsd`, M28.57).
 
 A router that does not acknowledge the retransmit schedule is the generic
-kind `"timeout"`, and console output over the buffer cap is `"limit"`. The receive loop catches only `net`'s `"timeout"`, which
+kind `"timeout"`, and a `send` that meets a full console buffer is `"limit"`. The receive loop catches only `net`'s `"timeout"`, which
 means no packet yet; every other error, the generic kinds included, goes on
 unchanged. Any failure in `connect` closes the socket and the session state.
 
@@ -73,9 +77,11 @@ unchanged. Any failure in `connect` closes the socket and the session state.
   returns by its `timeoutMs`, however many datagrams arrive meanwhile; the
   login waits at most 20 polls for the salt and for the end of authentication.
 - **Console buffer.** Output not yet read with `recv` is held up to
-  `MAX_CONSOLE_CHARS` (1 Mi characters). The packet that would pass it throws
-  kind `"limit"` and is left unacknowledged and uncounted, so the router
-  resends it and nothing is lost once `recv` drains the buffer. The cap also
+  `MAX_CONSOLE_CHARS` (1 Mi characters). The packet that would pass it is left
+  unacknowledged and uncounted, so the router resends it and nothing is lost
+  once `recv` drains the buffer. `recv` never throws for it; `send` waits for
+  its own ACK first, so its counter stays in step, then throws kind `"limit"`
+  saying that the text was sent. The cap also
   bounds the cost of appending to the buffer, which copies it.
 
 ## Testing and validation
@@ -90,7 +96,9 @@ length, since `crypto` has no router side of EC-SRP), a router ending the
 session, a wrong password, an MD5 router refused before any proof reaches it,
 and a silent peer that gives kind `"timeout"`. A flood of foreign datagrams
 leaves the send schedule and `recv`'s deadline intact, and a full console
-buffer refuses a packet without acknowledging it.
+buffer refuses a packet without acknowledging it. A repeated old ACK, long
+input, a character split between packets, output that is not UTF-8, and a
+buffer filling up during `send` and `recv` are played the same way.
 Runt datagrams are dropped, and a socket closed under a read is kind
 `"closed"`.
 

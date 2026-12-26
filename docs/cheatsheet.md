@@ -1,6 +1,3 @@
-<!-- SPDX-License-Identifier: LGPL-3.0-only -->
-<!-- SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev> -->
-
 # mactelnet cheatsheet
 
 Every export of `@deckyard/mactelnet`. Background is in
@@ -10,11 +7,11 @@ Every export of `@deckyard/mactelnet`. Background is in
 import "@deckyard/mactelnet/" as mactelnet;
 ```
 
-A failed or refused login, an unknown local interface and a malformed MAC
-address throw an `Error` of kind `"mactelnet"`. A router that does not answer
-is kind `"timeout"`, console output left unread past 1 Mi characters
-(`MAX_CONSOLE_CHARS`) kind `"limit"`; a socket failure comes from `net`
-unchanged.
+A failed or refused login, an unknown local interface, a malformed MAC address
+and console output that is not UTF-8 throw an `Error` of kind `"mactelnet"`. A
+router that does not answer is kind `"timeout"`, a `send` with more than 1 Mi
+characters (`MAX_CONSOLE_CHARS`) of output unread kind `"limit"`; a socket
+failure comes from `net` unchanged.
 
 ## Types
 
@@ -45,7 +42,7 @@ unchanged.
 | `mactelnet.connect(iface, mac, user, password)` | `Session` | session start and EC-SRP login; a router offering only MD5 is refused |
 | `mactelnet.options(iface, mac, user, password)` | `Options` | what `connect` uses, `allowLegacyMd5` off |
 | `mactelnet.connectWith(opts)` | `Session` | `connect` with options; MD5 only with `allowLegacyMd5` |
-| `mactelnet.send(s, text)` | | console input; end a command with `"\r\n"` |
+| `mactelnet.send(s, text)` | | console input; end a command with `"\r\n"`; after a `"limit"` the text was sent |
 | `mactelnet.recv(s, timeoutMs)` | `string` | output so far, waiting at most `timeoutMs` |
 | `mactelnet.closed(s)` | `bool` | whether the router ended the session |
 | `mactelnet.close(s)` | | end the session, release the socket |

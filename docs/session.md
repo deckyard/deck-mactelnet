@@ -1,6 +1,3 @@
-<!-- SPDX-License-Identifier: LGPL-3.0-only -->
-<!-- SPDX-FileCopyrightText: Copyright (C) 2026 mplx <mplx@jennifer-lang.dev> -->
-
 # A session
 
 ```jennifer
@@ -22,9 +19,14 @@ call it again for the rest. `closed` tells whether the router ended the
 session.
 
 Output the router sends while you are not calling `recv` (during `send`, say)
-is kept for the next `recv`, up to 1 Mi characters. Past that the call throws
-kind `"limit"`; the packet is not acknowledged, so the router sends it again
-after a `recv` has made room.
+is kept for the next `recv`, up to 1 Mi characters. A packet past that is not
+acknowledged, so the router sends it again after a `recv` has made room. A
+`send` that meets a full buffer throws kind `"limit"`: its text was sent, so
+call `recv` rather than sending it again.
+
+Output that is not UTF-8 (a comment typed in a legacy code page) is dropped,
+packet by packet, and the next `recv` throws kind `"mactelnet"` once; call it
+again for the rest.
 
 A blank password is valid; a factory-default router has `admin` with none.
 

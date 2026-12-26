@@ -23,10 +23,11 @@
  * offline guess - unless `Options.allowLegacyMd5` is set (`connectWith`). The
  * local interface's MAC is read from `/sys/class/net`.
  *
- * A failed or refused login or a malformed MAC address throws
+ * A failed or refused login, a malformed MAC address or console output that is
+ * not UTF-8 throws
  * `Error{kind: "mactelnet"}`; a router that does not answer is the generic kind
- * `"timeout"`, console output left unread past `MAX_CONSOLE_CHARS` (1 Mi
- * characters) is `"limit"`, and a socket failure comes from `net` unchanged. Needs
+ * `"timeout"`, a `send` with more than `MAX_CONSOLE_CHARS` (1 Mi characters) of
+ * console output unread is `"limit"`, and a socket failure comes from `net` unchanged. Needs
  * the default `jennifer` binary (`net`, and broadcast UDP is Linux-only).
  *
  * SECURITY: MAC-Telnet is an unauthenticated-transport, cleartext L2 protocol -
@@ -46,6 +47,7 @@ use crypto;
 use hash;
 use binary;
 use convert;
+use math;
 use strings;
 use encoding;
 use fs;
@@ -81,9 +83,13 @@ def const MAX_DATAGRAM as int init 1600;
 def const POLL_MS as int init 120;
 
 # Cap on the console output buffered between two `recv` calls (characters).
-# Past it the packet that would overflow it is left unacknowledged and the call
-# throws kind "limit"; the router resends it once `recv` has drained the buffer.
+# The packet that would overflow it is left unacknowledged, so the router
+# resends it once `recv` has drained the buffer.
 def const MAX_CONSOLE_CHARS as int init 1048576;
+
+# Text bytes per DATA packet: a packet with its header must fit one Ethernet
+# frame, so longer console input goes out as several.
+def const MAX_SEND_BYTES as int init 1024;
 
 func retransmitMs() {
     return [150, 250, 500, 900, 1500];
@@ -133,13 +139,14 @@ export def struct Options {
 };
 
 # One decoded server DATA packet's salient contents (private): collected plain
-# terminal text, an auth salt if a PASSSALT control was present, and the auth /
-# end flags.
+# terminal text, an auth salt if a PASSSALT control was present, the auth / end
+# flags, and `full` for a packet refused because the console buffer is full.
 def struct Frame {
     plain as string,
     salt as bytes,
     endAuth as bool,
-    ended as bool
+    ended as bool,
+    full as bool
 };
 
 # A parsed packet header (private): the fields the client dispatches on.
@@ -176,11 +183,14 @@ export func parseMac(s as string) as bytes {
     if (len($clean) != 12) {
         fail("invalid MAC address: " + $s);
     }
-    def b as bytes init encoding.fromText("hex", $clean);
-    if (len($b) != 6) {
-        fail("invalid MAC address: " + $s);
+    try {
+        return encoding.fromText("hex", $clean);
+    } catch (e) {
+        if ($e.kind != "encoding") {
+            throw $e;
+        }
     }
-    return $b;
+    fail("invalid MAC address: " + $s);
 }
 
 /**
@@ -321,6 +331,59 @@ func nowMs() {
     return time.unixMilliseconds(time.now());
 }
 
+# splitTail is how many bytes at the end of `raw` begin a UTF-8 character that
+# continues in the next packet.
+func splitTail(raw as bytes) {
+    def n as int init len($raw);
+    for (def back in 1..4) {
+        if ($back > $n) {
+            return 0;
+        }
+        def b as int init $raw[$n - $back];
+        if (($b & 0xc0) != 0x80) {
+            def need as int init 1;
+            if ($b >= 0xc0 and $b < 0xe0) {
+                $need = 2;
+            } elseif ($b >= 0xe0 and $b < 0xf0) {
+                $need = 3;
+            } elseif ($b >= 0xf0 and $b < 0xf8) {
+                $need = 4;
+            }
+            if ($need > $back) {
+                return $back;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+# Console is a packet's terminal text (private): decoded, with the bytes of a
+# character cut at its end as hex in `tail`; `bad` when it is not UTF-8.
+def struct Console {
+    text as string,
+    tail as string,
+    bad as bool
+};
+
+# decodeConsole decodes the terminal bytes `raw` that follow `tail`.
+func decodeConsole(tail as string, raw as bytes) {
+    def all as bytes init binary.concat(encoding.fromText("hex", $tail), $raw);
+    def end as int init len($all) - splitTail($all);
+    try {
+        return Console{
+            text: encoding.decode("utf-8", $all[..$end]),
+            tail: encoding.toText("hex", $all[$end..]),
+            bad: false
+        };
+    } catch (e) {
+        if ($e.kind != "encoding") {
+            throw $e;
+        }
+    }
+    return Console{text: "", tail: "", bad: true};
+}
+
 func drainBuf(state as kv.Store) {
     def b as string init kv.get($state, "buf");
     kv.set($state, "buf", "", 0);
@@ -337,10 +400,9 @@ func sendRaw(s as Session, packet as bytes) {
 # bindDevice best-effort-binds the broadcast socket to `iface` (SO_BINDTODEVICE),
 # so egress and ingress use that link rather than whichever one the kernel
 # routing table picks for 255.255.255.255 - the difference between reaching the
-# right NIC and silently timing out on a multi-homed host. The bind needs
-# CAP_NET_RAW (root); when unprivileged it is skipped, leaving the historical
-# wildcard behavior (reliable on a single-NIC host, where there is only one link
-# to use). A multi-homed host therefore needs to run this with privilege.
+# right NIC and silently timing out on a multi-homed host. Linux before 5.7 needs
+# CAP_NET_RAW for the bind; refused, it is skipped, which is reliable only on a
+# host with one link.
 func bindDevice(sock as net.UDPSocket, iface as string) {
     try {
         net.bindToDevice($sock, $iface);
@@ -389,7 +451,9 @@ func ackFor(s as Session, pkt as bytes) {
 # processData acknowledges a server DATA packet, drops duplicates by the receive
 # counter, walks its control blocks, buffers any plain terminal text, and returns
 # a Frame describing what it found. A packet whose text does not fit the console
-# buffer is neither acknowledged nor counted, so the router sends it again.
+# buffer is neither acknowledged nor counted, so the router sends it again. Text
+# that is not UTF-8 is dropped and noted for `recv` to report: left
+# unacknowledged, the packet would come back forever.
 func processData(s as Session, pkt as bytes) {
     def h as Header init parseHeader($pkt);
 
@@ -397,12 +461,12 @@ func processData(s as Session, pkt as bytes) {
     def isNew as bool init ($h.counter > $inc) or (($inc - $h.counter) > 65535);
     if (not $isNew) {
         ackFor($s, $pkt);
-        return Frame{plain: "", salt: emptyBytes(), endAuth: false, ended: false};
+        return Frame{plain: "", salt: emptyBytes(), endAuth: false, ended: false, full: false};
     }
 
     def payload as bytes init $pkt[HEADER_LEN..];
     def off as int init 0;
-    def plain as string init "";
+    def console as Console init Console{text: "", tail: kv.get($s.state, "tail"), bad: false};
     def salt as bytes init emptyBytes();
     def endAuth as bool init false;
     while ($off < len($payload)) {
@@ -421,21 +485,25 @@ func processData(s as Session, pkt as bytes) {
             }
             $off = $dstart + $clen;
         } else {
-            $plain = $plain + encoding.decode("utf-8", $payload[$off..]);
+            $console = decodeConsole($console.tail, $payload[$off..]);
             $off = len($payload);
         }
     }
-    checkBufRoom($s.state, $plain);
+    checkBufRoom($s.state, $console.text);
     ackFor($s, $pkt);
     setInt($s.state, "in", $h.counter);
-    appendBuf($s.state, $plain);
-    return Frame{plain: $plain, salt: $salt, endAuth: $endAuth, ended: false};
+    kv.set($s.state, "tail", $console.tail, 0);
+    if ($console.bad) {
+        kv.set($s.state, "bad", "1", 0);
+    }
+    appendBuf($s.state, $console.text);
+    return Frame{plain: $console.text, salt: $salt, endAuth: $endAuth, ended: false, full: false};
 }
 
 # markEnd records that the server closed the session.
 func markEnd(s as Session) {
     kv.set($s.state, "open", "0", 0);
-    return Frame{plain: "", salt: emptyBytes(), endAuth: false, ended: true};
+    return Frame{plain: "", salt: emptyBytes(), endAuth: false, ended: true, full: false};
 }
 
 # dispatch handles one received packet, returning the Frame(s) it produced (a
@@ -454,13 +522,38 @@ func dispatch(s as Session, pkt as bytes) {
     return $out;
 }
 
-# sendReliable sends a packet and resends it on the retransmit schedule until an
-# ACK for this session arrives, draining (and collecting) any DATA / END packets
+# dispatchOrFull is dispatch with a Frame marked `full`, instead of the error,
+# for a packet the console buffer has no room for.
+func dispatchOrFull(s as Session, pkt as bytes) {
+    try {
+        return dispatch($s, $pkt);
+    } catch (e) {
+        if ($e.kind != "limit") {
+            throw $e;
+        }
+    }
+    return [Frame{plain: "", salt: emptyBytes(), endAuth: false, ended: false, full: true}];
+}
+
+# ackCounter is the counter that acknowledges `packet`: every payload byte up to
+# its end.
+func ackCounter(packet as bytes) {
+    def before as int init binary.readUint("be", $packet, 18, 4);
+    return ($before + len($packet) - HEADER_LEN) & 0xffffffff;
+}
+
+# sendReliable sends a packet and resends it on the retransmit schedule until
+# its ACK arrives, draining (and collecting) any DATA / END packets
 # that turn up while waiting. Each wait ends at its interval's deadline however
-# many datagrams arrive, so a flood of other packets cannot stretch it. Returns
-# the collected Frames; throws kind "timeout" when the schedule runs out.
+# many datagrams arrive, so a flood of other packets cannot stretch it. An ACK
+# with another counter does not count: the router repeats the last one for a
+# packet it got twice, and every ten seconds on an idle session. A full console
+# buffer does not stop the wait, since the router may already have the packet;
+# it is a Frame marked `full`. Returns the collected Frames; throws kind
+# "timeout" when the schedule runs out.
 func sendReliable(s as Session, packet as bytes) {
     def frames as list of Frame init [];
+    def acked as int init ackCounter($packet);
     for (def interval in retransmitMs()) {
         sendRaw($s, $packet);
         def deadline as int init nowMs() + $interval;
@@ -471,10 +564,10 @@ func sendReliable(s as Session, packet as bytes) {
                 break;
             }
             def h as Header init parseHeader($pkt);
-            if (ours($s, $h) and $h.ptype == PTYPE_ACK) {
+            if (ours($s, $h) and $h.ptype == PTYPE_ACK and $h.counter == $acked) {
                 return $frames;
             }
-            for (def fr in dispatch($s, $pkt)) {
+            for (def fr in dispatchOrFull($s, $pkt)) {
                 $frames[] = $fr;
             }
             $wait = $deadline - nowMs();
@@ -551,6 +644,15 @@ func anyEnded(frames as list of Frame) {
     return false;
 }
 
+func anyFull(frames as list of Frame) {
+    for (def f in $frames) {
+        if ($f.full) {
+            return true;
+        }
+    }
+    return false;
+}
+
 func closeQuiet(s as Session) {
     try {
         net.close($s.sock);
@@ -574,10 +676,10 @@ func closeQuiet(s as Session) {
  * `iface` is the local interface to reach the router on: its MAC is read from
  * `/sys/class/net/<iface>/address`, and the broadcast socket is best-effort bound
  * to the interface (`SO_BINDTODEVICE`) so a multi-homed host sends out that link
- * rather than one the kernel routing table picks. The bind needs root; when
- * unprivileged it is skipped (fine on a single-NIC host, but a multi-homed host
- * should run this with privilege or it may time out on the wrong NIC). `mac` is
- * the router's MAC. A blank password is valid (a factory-default `admin`). Throws
+ * rather than one the kernel routing table picks. Linux before 5.7 needs
+ * CAP_NET_RAW for the bind; without it the bind is skipped (fine on a single-NIC
+ * host, but a multi-homed one may time out on the wrong NIC). `mac` is the
+ * router's MAC. A blank password is valid (a factory-default `admin`). Throws
  * kind `"timeout"` when the router does not answer and `Error{kind: "mactelnet"}`
  * on a failed or refused login.
  * @param iface {string} local network interface name (e.g. "eth0")
@@ -635,6 +737,8 @@ func openSession(opts as Options, target as string) {
     kv.set($store, "out", "0", 0);
     kv.set($store, "in", "-1", 0);
     kv.set($store, "buf", "", 0);
+    kv.set($store, "tail", "", 0);
+    kv.set($store, "bad", "0", 0);
     kv.set($store, "open", "1", 0);
     kv.set($store, "target", $target, 0);
 
@@ -736,13 +840,31 @@ func openSession(opts as Options, target as string) {
 /**
  * Send a console command (or any raw input) to the router. Include a trailing
  * "\r\n" to submit a command line. Output is not returned here; read it with
- * `recv`.
+ * `recv`. Text over 1024 bytes goes out in several packets. Throws kind
+ * `"limit"` when more than `MAX_CONSOLE_CHARS` of output are unread; the text was
+ * sent then, so call `recv` rather than sending it again.
  * @param s {Session} the session
  * @param text {string} the text to send
  * @return {null} nothing
  */
 export func send(s as Session, text as string) as null {
-    sendData($s, utf8($text));
+    def raw as bytes init utf8($text);
+    def full as bool init false;
+    def off as int init 0;
+    while ($off < len($raw)) {
+        def end as int init math.min($off + MAX_SEND_BYTES, len($raw));
+        if (anyFull(sendData($s, $raw[$off..$end]))) {
+            $full = true;
+        }
+        $off = $end;
+    }
+    if ($full) {
+        throw Error{
+            kind: "limit",
+            message: "mactelnet: the text was sent, but more than {MAX_CONSOLE_CHARS} characters " +
+                "of console output are unread; call recv"
+        };
+    }
     return;
 }
 
@@ -750,12 +872,25 @@ export func send(s as Session, text as string) as null {
  * Read whatever console output has arrived, waiting up to `timeoutMs` for the
  * first byte. Returns the accumulated text (possibly ""); call it again to read
  * more. ANSI escape sequences from the RouterOS CLI are passed through verbatim.
+ * Output that is not UTF-8 is dropped and reported once as kind `"mactelnet"`; the
+ * next call returns the rest.
  * @param s {Session} the session
  * @param timeoutMs {int} how long to wait for output, in milliseconds
  * @return {string} the console output received
  */
 export func recv(s as Session, timeoutMs as int) as string {
-    pump($s, $timeoutMs);
+    try {
+        pump($s, $timeoutMs);
+    } catch (e) {
+        # A full buffer: hand it over. The packet that did not fit comes again.
+        if ($e.kind != "limit") {
+            throw $e;
+        }
+    }
+    if (kv.get($s.state, "bad") == "1") {
+        kv.set($s.state, "bad", "0", 0);
+        fail("console output that is not UTF-8 was dropped");
+    }
     return drainBuf($s.state);
 }
 

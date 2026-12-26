@@ -60,6 +60,14 @@ func testParseMacRejectsBadLength() {
     testing.assertThrows("badMac", "mactelnet");
 }
 
+func badMacDigits() {
+    parseMac("zz:bb:cc:dd:ee:ff");
+}
+
+func testParseMacRejectsBadDigits() {
+    testing.assertThrows("badMacDigits", "mactelnet");
+}
+
 func testBuildHeaderClientLayout() {
     def src as bytes init parseMac("01:02:03:04:05:06");
     def dst as bytes init parseMac("aa:bb:cc:dd:ee:ff");
@@ -463,6 +471,8 @@ func looseSession(target as string) {
     kv.set($store, "out", "0", 0);
     kv.set($store, "in", "-1", 0);
     kv.set($store, "buf", "", 0);
+    kv.set($store, "tail", "", 0);
+    kv.set($store, "bad", "0", 0);
     kv.set($store, "open", "1", 0);
     kv.set($store, "target", $target, 0);
     return Session{
@@ -557,4 +567,150 @@ func testUnreadConsoleOutputIsCapped() {
     testing.assertEqual(recv($s, 0), "hello");
     testing.assertEqual(getInt($s.state, "in"), 0);
     testing.assertEqual(MAX_CONSOLE_CHARS, 1048576);
+}
+
+# --- acknowledgements, long input and console text ------------------------------
+
+# dataPacket is a router's DATA packet for a looseSession.
+func dataPacket(counter as int, body as bytes) {
+    return binary.concat(srvHeader(PTYPE_DATA, 1234, $counter), $body);
+}
+
+# lossyPeer takes DATA packets on `sock`: it answers the first copy with
+# `before` and a repeated ACK of the byte count 0, as an idle router sends, and
+# acknowledges only the second. It returns how many copies arrived.
+func lossyPeer(sock as net.UDPSocket, before as list of bytes) {
+    def copies as int init 0;
+    while ($copies < 2) {
+        net.setReadDeadline($sock, 1000);
+        def dg as net.Datagram;
+        try {
+            $dg = net.recvFrom($sock, MAX_DATAGRAM);
+        } catch (e) {
+            if ($e.kind != "timeout") {
+                throw $e;
+            }
+            return $copies;
+        }
+        $copies = $copies + 1;
+        def counter as int init 0;
+        if ($copies == 2) {
+            $counter = len($dg.data) - HEADER_LEN;
+        } else {
+            for (def pkt in $before) {
+                net.sendTo($sock, $dg.peer, $pkt);
+            }
+        }
+        net.sendTo($sock, $dg.peer, srvHeader(PTYPE_ACK, 1234, $counter));
+    }
+    return $copies;
+}
+
+# An ACK for fewer bytes than the packet ends at is an old one (the router
+# repeats it on an idle session): the packet is sent again until its own comes.
+func testAnOldAckDoesNotConfirmAPacket() {
+    def sock as net.UDPSocket init net.listenUDP("127.0.0.1:0");
+    defer net.close($sock);
+    def peer as task of int init spawn {
+        return lossyPeer($sock, []);
+    };
+    def s as Session init looseSession(net.address($sock));
+    defer net.close($s.sock);
+    send($s, "/ip address print\r\n");
+    testing.assertEqual(task.wait($peer), 2);
+}
+
+# Text past one packet goes out in several, none over MAX_SEND_BYTES, and no
+# text sends nothing (an empty packet would share its counter with the next).
+func testLongInputIsSplit() {
+    def sock as net.UDPSocket init net.listenUDP("127.0.0.1:0");
+    defer net.close($sock);
+    def peer as task of list of string init spawn {
+        return fakeRouter($sock, "", ecSrpSalt(), 500);
+    };
+    def s as Session init looseSession(net.address($sock));
+    defer net.close($s.sock);
+    def text as string init strings.replicate("0123456789", 300);
+    send($s, $text);
+    send($s, "");
+    def got as list of string init task.wait($peer);
+    testing.assertEqual(len($got), 3);
+    testing.assertEqual(strings.join($got, ""), $text);
+    testing.assertEqual(getInt($s.state, "out"), 3000);
+}
+
+# The router cuts its output into packets by bytes, so a character may be split
+# between two.
+func testACharacterSplitBetweenPackets() {
+    def sink as net.UDPSocket init net.listenUDP("127.0.0.1:0");
+    defer net.close($sink);
+    def s as Session init looseSession(net.address($sink));
+    defer net.close($s.sock);
+    def raw as bytes init utf8("a\u20acb\U0001F600c");
+    for (def i in 0..len($raw)) {
+        processData($s, dataPacket($i, $raw[$i..$i + 1]));
+    }
+    testing.assertEqual(recv($s, 0), "a\u20acb\U0001F600c");
+    testing.assertEqual(splitTail(encoding.fromText("hex", "e282")), 2);
+    testing.assertEqual(splitTail(encoding.fromText("hex", "e282ac")), 0);
+    testing.assertEqual(splitTail(encoding.fromText("hex", "ff")), 0);
+}
+
+# Output that is not UTF-8 is acknowledged, so the router does not send it
+# forever, and reported once; the session goes on.
+func testNonUtf8OutputIsReportedOnce() {
+    def sink as net.UDPSocket init net.listenUDP("127.0.0.1:0");
+    defer net.close($sink);
+    def s as Session init looseSession(net.address($sink));
+    defer net.close($s.sock);
+    processData($s, dataPacket(0, encoding.fromText("hex", "636166e920")));
+    net.setReadDeadline($sink, 1000);
+    testing.assertEqual(net.recvFrom($sink, MAX_DATAGRAM).data[1], PTYPE_ACK);
+    processData($s, dataPacket(5, utf8("next")));
+    try {
+        recv($s, 0);
+        throw Error{kind: "missed", message: "output that is not UTF-8"};
+    } catch (e) {
+        testing.assertEqual($e.kind, "mactelnet");
+    }
+    testing.assertEqual(recv($s, 0), "next");
+}
+
+# recv hands over a full buffer even while the router keeps sending the packet
+# that did not fit.
+func testRecvDrainsAFullBuffer() {
+    def router as net.UDPSocket init net.listenUDP("127.0.0.1:0");
+    defer net.close($router);
+    def s as Session init looseSession(net.address($router));
+    defer net.close($s.sock);
+    kv.set($s.state, "buf", strings.replicate("x", 1048574), 0);
+    def pkt as bytes init dataPacket(0, utf8("hello"));
+    def port as string init strings.split(net.address($s.sock), ":")[1];
+    net.sendTo($router, "127.0.0.1:" + $port, $pkt);
+    testing.assertEqual(len(recv($s, 500)), 1048574);
+    net.sendTo($router, "127.0.0.1:" + $port, $pkt);
+    testing.assertEqual(recv($s, 500), "hello");
+}
+
+# A buffer that fills up while send waits for its ACK does not end the wait:
+# the text is confirmed and counted before send throws, or the router would take
+# the next text for a repeat of it.
+func testAFullBufferDoesNotLoseASend() {
+    def sock as net.UDPSocket init net.listenUDP("127.0.0.1:0");
+    defer net.close($sock);
+    def s as Session init looseSession(net.address($sock));
+    defer net.close($s.sock);
+    kv.set($s.state, "buf", strings.replicate("x", 1048574), 0);
+    def peer as task of int init spawn {
+        return lossyPeer($sock, [dataPacket(0, utf8("hello"))]);
+    };
+    try {
+        send($s, "/quit");
+        throw Error{kind: "missed", message: "a full buffer"};
+    } catch (e) {
+        testing.assertEqual($e.kind, "limit");
+        testing.assertContains($e.message, "the text was sent");
+    }
+    testing.assertEqual(task.wait($peer), 2);
+    testing.assertEqual(getInt($s.state, "out"), 5);
 }
