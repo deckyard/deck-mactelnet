@@ -714,3 +714,73 @@ func testAFullBufferDoesNotLoseASend() {
     testing.assertEqual(task.wait($peer), 2);
     testing.assertEqual(getInt($s.state, "out"), 5);
 }
+
+# --- the end of a session -------------------------------------------------------
+
+func kindOfSend(s as Session, text as string) {
+    try {
+        send($s, $text);
+    } catch (e) {
+        return $e.kind;
+    }
+    return "";
+}
+
+func kindOfRecv(s as Session, timeoutMs as int) {
+    try {
+        recv($s, $timeoutMs);
+    } catch (e) {
+        return $e.kind;
+    }
+    return "";
+}
+
+# After the router's END, send fails at once instead of resending for three
+# seconds, and recv hands over what came before it.
+func testAnEndedSessionIsClosed() {
+    def sink as net.UDPSocket init net.listenUDP("127.0.0.1:0");
+    defer net.close($sink);
+    def s as Session init looseSession(net.address($sink));
+    defer net.close($s.sock);
+    processData($s, dataPacket(0, utf8("bye")));
+    testing.assertFalse(closed($s));
+    markEnd($s);
+    testing.assertTrue(closed($s));
+    def start as int init clockMs();
+    testing.assertEqual(kindOfSend($s, "/quit\r\n"), "closed");
+    testing.assertEqual(kindOfSend($s, ""), "closed");
+    testing.assertEqual(recv($s, 5000), "bye");
+    testing.assertEqual(kindOfRecv($s, 5000), "closed");
+    testing.assertTrue(msSince($start) < 2000);
+}
+
+# An END in place of the ACK: the session ended, the router is not missing.
+func testAnEndDuringSendIsClosed() {
+    def router as net.UDPSocket init net.listenUDP("127.0.0.1:0");
+    defer net.close($router);
+    def s as Session init looseSession(net.address($router));
+    defer net.close($s.sock);
+    def port as string init strings.split(net.address($s.sock), ":")[1];
+    net.sendTo($router, "127.0.0.1:" + $port, srvHeader(PTYPE_END, 1234, 0));
+    testing.assertEqual(kindOfSend($s, "/ip address print\r\n"), "closed");
+}
+
+func testAClosedSessionIsClosed() {
+    def sink as net.UDPSocket init net.listenUDP("127.0.0.1:0");
+    defer net.close($sink);
+    def s as Session init looseSession(net.address($sink));
+    close($s);
+    testing.assertTrue(closed($s));
+    testing.assertEqual(kindOfSend($s, "x"), "closed");
+    testing.assertEqual(kindOfRecv($s, 0), "closed");
+    close($s);
+}
+
+func testANegativeWaitIsRefused() {
+    def sink as net.UDPSocket init net.listenUDP("127.0.0.1:0");
+    defer net.close($sink);
+    def s as Session init looseSession(net.address($sink));
+    defer net.close($s.sock);
+    testing.assertEqual(kindOfRecv($s, -1), "mactelnet");
+    testing.assertEqual(kindOfRecv($s, 0), "");
+}

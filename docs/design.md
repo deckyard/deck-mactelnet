@@ -59,7 +59,11 @@ caller's input or the router's refusal, not from a status or code the router
 reports, so there is no error struct (as for `@deckyard/statsd`, M28.57).
 
 A router that does not acknowledge the retransmit schedule is the generic
-kind `"timeout"`, and a `send` that meets a full console buffer is `"limit"`. The receive loop catches only `net`'s `"timeout"`, which
+kind `"timeout"`, and a `send` that meets a full console buffer is `"limit"`.
+`send` on a session the router or the caller ended is `"closed"`, at once
+rather than after the retransmit schedule; so is `recv` once the output that
+came before the end is read. A negative `recv` wait is the caller's error,
+kind `"mactelnet"`. The receive loop catches only `net`'s `"timeout"`, which
 means no packet yet; every other error, the generic kinds included, goes on
 unchanged. Any failure in `connect` closes the socket and the session state.
 
@@ -99,7 +103,8 @@ leaves the send schedule and `recv`'s deadline intact, and a full console
 buffer refuses a packet without acknowledging it. A repeated old ACK, long
 input, a character split between packets, output that is not UTF-8, and a
 buffer filling up during `send` and `recv` are played the same way.
-Runt datagrams are dropped, and a socket closed under a read is kind
+An END from the router and a local `close` end `send` and `recv` with kind
+`"closed"`. Runt datagrams are dropped, and a socket closed under a read is kind
 `"closed"`.
 
 The EC-SRP arithmetic itself is tested in `jennifer`'s `crypto` library,

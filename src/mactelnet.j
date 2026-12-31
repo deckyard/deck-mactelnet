@@ -842,19 +842,30 @@ func openSession(opts as Options, target as string) {
  * "\r\n" to submit a command line. Output is not returned here; read it with
  * `recv`. Text over 1024 bytes goes out in several packets. Throws kind
  * `"limit"` when more than `MAX_CONSOLE_CHARS` of output are unread; the text was
- * sent then, so call `recv` rather than sending it again.
+ * sent then, so call `recv` rather than sending it again. Throws kind `"closed"`
+ * once the session has ended, or when it ends before the text is through.
  * @param s {Session} the session
  * @param text {string} the text to send
  * @return {null} nothing
  */
 export func send(s as Session, text as string) as null {
+    ensureOpen($s);
     def raw as bytes init utf8($text);
     def full as bool init false;
     def off as int init 0;
     while ($off < len($raw)) {
+        ensureOpen($s);
         def end as int init math.min($off + MAX_SEND_BYTES, len($raw));
-        if (anyFull(sendData($s, $raw[$off..$end]))) {
-            $full = true;
+        try {
+            if (anyFull(sendData($s, $raw[$off..$end]))) {
+                $full = true;
+            }
+        } catch (e) {
+            if ($e.kind == "timeout") {
+                # No answer because the router's END came instead of the ACK.
+                ensureOpen($s);
+            }
+            throw $e;
         }
         $off = $end;
     }
@@ -873,34 +884,62 @@ export func send(s as Session, text as string) as null {
  * first byte. Returns the accumulated text (possibly ""); call it again to read
  * more. ANSI escape sequences from the RouterOS CLI are passed through verbatim.
  * Output that is not UTF-8 is dropped and reported once as kind `"mactelnet"`; the
- * next call returns the rest.
+ * next call returns the rest. Once the session has ended, it returns what is left
+ * without waiting, then throws kind `"closed"`. A negative `timeoutMs` is kind
+ * `"mactelnet"`.
  * @param s {Session} the session
  * @param timeoutMs {int} how long to wait for output, in milliseconds
  * @return {string} the console output received
  */
 export func recv(s as Session, timeoutMs as int) as string {
-    try {
-        pump($s, $timeoutMs);
-    } catch (e) {
-        # A full buffer: hand it over. The packet that did not fit comes again.
-        if ($e.kind != "limit") {
-            throw $e;
+    if ($timeoutMs < 0) {
+        fail("timeoutMs must be >= 0, got {$timeoutMs}");
+    }
+    def over as bool init closed($s);
+    if (not $over) {
+        try {
+            pump($s, $timeoutMs);
+        } catch (e) {
+            # A full buffer: hand it over. The packet that did not fit comes again.
+            if ($e.kind != "limit") {
+                throw $e;
+            }
         }
     }
     if (kv.get($s.state, "bad") == "1") {
         kv.set($s.state, "bad", "0", 0);
         fail("console output that is not UTF-8 was dropped");
     }
-    return drainBuf($s.state);
+    def text as string init drainBuf($s.state);
+    if ($over and $text == "") {
+        ensureOpen($s);
+    }
+    return $text;
 }
 
 /**
- * Whether the router has closed the session (an END packet was seen).
+ * Whether the session is over: the router closed it (an END packet was seen) or
+ * `close` was called.
  * @param s {Session} the session
  * @return {bool} true once the session has ended
  */
 export func closed(s as Session) as bool {
-    return kv.get($s.state, "open") == "0";
+    try {
+        return kv.get($s.state, "open") == "0";
+    } catch (e) {
+        # `close` released the session state.
+        if ($e.kind == "closed") {
+            return true;
+        }
+        throw $e;
+    }
+}
+
+# ensureOpen throws kind "closed" once the session is over.
+func ensureOpen(s as Session) {
+    if (closed($s)) {
+        throw Error{kind: "closed", message: "mactelnet: the session has ended"};
+    }
 }
 
 /**

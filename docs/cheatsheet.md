@@ -43,8 +43,8 @@ failure comes from `net` unchanged.
 | `mactelnet.options(iface, mac, user, password)` | `Options` | what `connect` uses, `allowLegacyMd5` off |
 | `mactelnet.connectWith(opts)` | `Session` | `connect` with options; MD5 only with `allowLegacyMd5` |
 | `mactelnet.send(s, text)` | | console input; end a command with `"\r\n"`; after a `"limit"` the text was sent |
-| `mactelnet.recv(s, timeoutMs)` | `string` | output so far, waiting at most `timeoutMs` |
-| `mactelnet.closed(s)` | `bool` | whether the router ended the session |
+| `mactelnet.recv(s, timeoutMs)` | `string` | output so far, waiting at most `timeoutMs` (>= 0); kind `"closed"` once the session ended and all is read |
+| `mactelnet.closed(s)` | `bool` | whether the router or `close` ended the session |
 | `mactelnet.close(s)` | | end the session, release the socket |
 
 ## MAC addresses

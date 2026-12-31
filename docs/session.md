@@ -15,8 +15,9 @@ The console is the router's text CLI, not the API: send a command line ending
 in `\r\n`, as you would type it, and read the echo and output with `recv`.
 `recv` returns what has arrived, possibly `""`, and passes the CLI's ANSI
 escapes through. It waits at most `timeoutMs`, even while output keeps coming;
-call it again for the rest. `closed` tells whether the router ended the
-session.
+call it again for the rest. `closed` tells whether the session is over, ended
+by the router or by `close`. From then on `send` throws kind `"closed"`, and
+`recv` returns what is left and then throws it too.
 
 Output the router sends while you are not calling `recv` (during `send`, say)
 is kept for the next `recv`, up to 1 Mi characters. A packet past that is not
